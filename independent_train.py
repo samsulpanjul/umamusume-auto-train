@@ -30,8 +30,14 @@
 #   21  sparks, umamusume details, rating, rewards and the event reward screens: Confirm x2, Close, then an adaptive Next loop that dismisses the follow-trainer popup with Cancel when it appears, checks to_home each iteration and clicks it on the career complete screen
 #       (28) -> loop back to screen 1
 #
-#   TODO for later
+#   TODO for later:
 #   - I want to save a screenshot of @devtools/independent_flow/21 - Sparks.jpg screen each run. It can be saved under log directory in a folder, last 20 screenshots are kept.
+#   - Get matching algorithm from events.py and replace the existing one.
+#   - assets/icons support_card_type'leri kullanarak sadece ilgili alanlari okuttur OCR'a sayfada
+#   - device_action_wrapper'da drag'i kullan swipe'i degil
+#   - locate_and_click - device_action_wrapper'den kullan
+#   - get_secs'den sonra sleep'lere gerek yok
+#   - skill_list_everything.json'da gene version olanlari alma - scrape_skilss.py ile ayiklanmis dosya yap
 
 import argparse
 import os
@@ -151,6 +157,27 @@ def adb_alive():
     return any(entry.serial == bot.device_id and entry.state == "device" for entry in adb.list())
   except Exception:
     return False
+
+def recover_adb_connection(timeout_s=5 * 3):
+  # The emulator can be closed/restarted mid-run: wait for its ADB serial to
+  # come back, then rebind the module-level device handle. True when usable.
+  deadline = time.time() + timeout_s
+  attempts = 0
+  while time.time() < deadline and bot.is_bot_running:
+    attempts += 1
+    try:
+      adb.connect(bot.device_id, timeout=5)
+    except Exception:
+      pass
+    if adb_alive():
+      adb_actions.device = adb.device(bot.device_id)
+      device_action.flush_screenshot_cache()
+      info("ADB connection restored.")
+      return True
+    if attempts == 1 or attempts % 3 == 0:
+      warning(f"ADB device {bot.device_id} is not available, retrying...")
+    time.sleep(10)
+  return False
 
 # ---------------------------------------------------------------------------
 # Launch parameters (own parser, doesn't interfere with utils.log's args)
@@ -1062,6 +1089,27 @@ def detect_career_state(min_search=0.5):
       return name
   return None
 
+def detect_home_state(min_search_time=2.0):
+  # Check all three home career-button states on one screenshot: much faster
+  # than three sequential locate() searches when only one is present. Returns
+  # the state name or None. min_search_time lets a transition settle.
+  templates = {
+    "post_career": flow_templates["post_career"],
+    "training_independently": flow_templates["training_independently"],
+    "career_btn": flow_templates["career_btn"],
+  }
+  deadline = time.time() + get_secs(min_search_time)
+  while True:
+    device_action.flush_screenshot_cache()
+    screenshot = device_action.screenshot(region_ltrb=game_window_ltrb())
+    matches = device_action.multi_match_templates(templates, screenshot=screenshot, threshold=0.8)
+    for name in ("post_career", "training_independently", "career_btn"):
+      if matches.get(name):
+        return name
+    if time.time() >= deadline:
+      return None
+    sleep(0.5)
+
 def complete_career_sequence():
   # Finish -> Next -> Confirm x2 -> Close -> adaptive Next/to_home loop (the number of Next screens varies) until the home screen is reached.
   deadline = time.time() + get_secs(120)
@@ -1151,16 +1199,15 @@ def step_reach_home():
   # Wait until the home screen shows one of the three career button states,
   # actively navigating back when needed. When every known navigation button
   # and popup fails, a bounded safe-space tap advances unrecognized
-  # intro/notice screens.
-  home_states = (flow_templates["post_career"], flow_templates["training_independently"], flow_templates["career_btn"])
+  # intro/notice screens. Returns the detected state name or None.
   deadline = time.time() + get_secs(60)
   advance_taps = 0
+  device_action.check_if_connecting()
   while time.time() < deadline:
-    device_action.flush_screenshot_cache()
-    for template in home_states:
-      if device_action.locate(template, min_search_time=get_secs(2), region_ltrb=game_window_ltrb()):
-        info("Home screen detected.")
-        return True
+    state = detect_home_state()
+    if state:
+      info(f"Home screen detected ({state}).")
+      return state
     # Recover screens a previous run (or a finished training) may have left open.
     handled = False
     if device_action.locate(flow_templates["overview"], min_search_time=get_secs(1)):
@@ -1170,7 +1217,7 @@ def step_reach_home():
     if device_action.locate(flow_templates["complete_career_btn"], min_search_time=get_secs(1)):
       info("Complete Career screen detected, finishing the leftover career first.")
       if not complete_career():
-        return False
+        return None
       handled = True
     if handled:
       advance_taps = 0
@@ -1203,7 +1250,7 @@ def step_reach_home():
       advance_taps += 1
     sleep(0.5)
   error("Could not reach the home screen within 60 seconds.")
-  return False
+  return None
 
 def select_load_list_slot(slot):
   # Click the Nth (1-based) "Load List" button on the My Agendas screen.
@@ -1331,18 +1378,19 @@ def run_career_cycle():
     info("Independent Training view is on screen, navigating home.")
     navigate_home_from_training()
   # Screen 1. Home screen: dispatch on the career button state. The popup in 1B (Independent Training) is handled inside the two career-state handlers below.
-  info("Navigating to the home screen.")
-  if not step_reach_home():
+  info("Checking the home screen state.")
+  state = step_reach_home()
+  if not state:
     return "failed"
-  if device_action.locate(flow_templates["post_career"], min_search_time=get_secs(2)):
+  if state == "post_career":
     if not handle_post_career_state():
       return "failed"
     return "restarted"  # leftover career finished, loop back to screen 1
-  if device_action.locate(flow_templates["training_independently"], min_search_time=get_secs(2)):
+  if state == "training_independently":
     if not handle_training_independently_state():
       return "failed"
     return "restarted"  # training finished, loop back to screen 1
-  # No training: start a new career.
+  # state == "career_btn": no training running.
   info("No training found, starting a new career.")
   if not wait_for_and_click(flow_templates["career_btn"], timeout_s=get_secs(15)):
     return "failed"
@@ -1471,11 +1519,14 @@ def main():
       except device_action.BotStopException:
         raise
       except (AdbError, OSError) as e:
-        # No connection when an action was attempted: exit cleanly instead of
-        # crashing. Restarting the bot resumes from whatever screen the game
-        # is on.
-        error(f"ADB connection lost ({e}), exiting.")
-        break
+        # The emulator was closed/restarted mid-run: wait for ADB to come
+        # back, then restart the cycle so the current screen is re-detected
+        # (the popup/training view is handled at the top of run_career_cycle).
+        warning(f"ADB connection lost ({e}), attempting to reconnect.")
+        if not recover_adb_connection():
+          error(f"Could not restore the ADB connection to {bot.device_id}, exiting.")
+          break
+        continue
       if status == "failed":
         error("Independent training flow failed, see logs above.")
         break
