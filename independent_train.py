@@ -27,6 +27,7 @@
 #   15  complete career screen -> spend all skill points (16-18: skill screen rounds, repeating while unspent points are detected): read SP counter (OCR), scan the whole list recording cost + gold flag + buy-list match, scroll back to top, then a two-tier greedy second pass: tier 1 buys every affordable skill from the stored buy list (config.json -> skill.skill_list), tier 2 maximizes the number of remaining skills bought (a gold skill's listed price includes the skill under it, which buying the gold auto-buys; if the base was picked as a cheaper single the plan upgrades it to the gold for the difference), the top of the list is reserved (pre-bought row 1 + 2 rows never bought)
 #   18  complete career (all points spent) -> Complete Career button
 #   19  complete career confirmation -> Finish
+#   19.5 skill evolution (optional): select the first (evolve) radio of every skill, scrolling the list, then Confirm once enabled
 #   20  career rank -> Next
 #   21  sparks, umamusume details, rating, rewards and the event reward screens: reactive click chain (next / next2 / confirm / ok / retry / close, plus Cancel for the follow-trainer popup once past Finish) until to_home appears on the career complete screen
 #       (28) -> loop back to screen 1
@@ -262,6 +263,18 @@ SKILL_SCROLL_DURATION_S = 0.5  # slow-swipe fallback only
 NO_FLING_INTERP_POINTS = 10    # MOVE events interpolating the fast travel
 NO_FLING_HOLD_EVENTS = 40      # stationary MOVE events before the lift
 NO_FLING_SUPPORTED = True      # flips off after the first "input motionevent" failure
+
+# Skill Evolution screen (appears between the Complete Career confirmation and
+# the career rank screen when the trainee has evolvable skills). Every skill
+# shows two radio buttons: the evolve option on top (coloured card) and "Don't
+# evolve" below (white card). Select the first radio of each pair, scrolling for
+# long lists; Confirm turns bright green once every skill has a choice.
+EVOLUTION_RADIO_THRESHOLD = 0.80   # radio_btn matches ~0.9
+EVOLUTION_PAIR_MAX_GAP = 150       # the two radios of one skill sit ~113px apart
+EVOLUTION_CARD_MIN_SAT = 35        # evolve cards ~76 mean saturation, Don't evolve ~6
+EVOLUTION_CONFIRM_MIN_VALUE = 170  # enabled Confirm ~207 brightness, disabled ~131
+EVOLUTION_SCROLL_STEP_PX = 300
+EVOLUTION_MAX_SCROLLS = 8
 
 def skill_sp_region():
   return constants.add_tuple_elements(game_window_ltrb(), SKILL_SP_OFFSETS)
@@ -855,7 +868,7 @@ def poll_training_completion_state(timeout_s=60):
     sleep(1)
   return None
 
-def wait_independent_training_popup(max_wait_s=51 * 60):
+def wait_independent_training_popup(max_wait_s=50 * 60):
   # Wait at the main-menu Independent Training popup until the training ends:
   # OCR the time left, sleep the countdown in real time (never past max_wait_s),
   # then confirm "0:00:00" with a second read. An interrupting popup that
@@ -1117,6 +1130,130 @@ def detect_home_state(min_search_time=2.0):
       return None
     sleep(0.5)
 
+def radio_card_is_evolve(radio, screenshot):
+  # The evolve option has a coloured skill card to the right of its radio; the
+  # "Don't evolve" row is white. Mean HSV saturation separates them cleanly.
+  x, y, w, h = radio
+  x1 = min(screenshot.shape[1], x + w + 10)
+  x2 = min(screenshot.shape[1], x + 380)
+  y1 = max(0, y - 5)
+  y2 = min(screenshot.shape[0], y + h + 5)
+  if x2 <= x1 or y2 <= y1:
+    return False
+  saturation = cv2.cvtColor(screenshot[y1:y2, x1:x2], cv2.COLOR_RGB2HSV)[:, :, 1]
+  return float(saturation.mean()) >= EVOLUTION_CARD_MIN_SAT
+
+def evolution_radios_to_click(radios, screenshot):
+  # Two radios per skill (evolve above, Don't evolve below). Pair close
+  # vertical neighbours and keep the top one. A lone leftover "Don't evolve"
+  # radio is skipped instead of consuming the next skill's first radio.
+  radios = sorted(radios, key=lambda box: box[1])
+  targets = []
+  i = 0
+  while i < len(radios):
+    if i + 1 < len(radios) and radios[i + 1][1] - radios[i][1] <= EVOLUTION_PAIR_MAX_GAP:
+      if radio_card_is_evolve(radios[i], screenshot):
+        targets.append(radios[i])
+        i += 2
+        continue
+    i += 1
+  return targets
+
+def evolution_confirm_enabled(matches, screenshot):
+  # The Confirm button matches the template in both states, but disabled is a
+  # dark olive and enabled a bright green, so compare mean brightness.
+  boxes = matches.get("confirm_btn")
+  if not boxes:
+    return False
+  x, y, w, h = max(boxes, key=lambda box: box[1])
+  inner = screenshot[y + 8:y + h - 8, x + 8:x + w - 8]
+  if inner.size == 0:
+    return False
+  value = cv2.cvtColor(inner, cv2.COLOR_RGB2HSV)[:, :, 2]
+  return float(value.mean()) >= EVOLUTION_CONFIRM_MIN_VALUE
+
+def handle_skill_evolution():
+  # Select the first (evolve) radio of every skill, scrolling for long lists,
+  # then press Confirm once it switches to the enabled (bright green) state.
+  evolution_templates = {
+    "radio_btn": "assets/buttons/radio_btn.png",
+    "confirm_btn": "assets/buttons/confirm_btn.png",
+  }
+  offset_x = constants.GAME_WINDOW_REGION[0]
+  deadline = time.time() + get_secs(90)
+  info("Skill Evolution screen detected, selecting the first option for each skill.")
+
+  def scan():
+    device_action.flush_screenshot_cache()
+    shot = device_action.screenshot()
+    found = device_action.multi_match_templates(evolution_templates, screenshot=shot, threshold=EVOLUTION_RADIO_THRESHOLD)
+    return shot, found
+
+  previous_targets = None
+  selected = 0
+  scrolls = 0
+  while time.time() < deadline:
+    screenshot, matches = scan()
+
+    # Confirm is enabled once every skill has a choice.
+    if evolution_confirm_enabled(matches, screenshot):
+      break
+
+    targets = evolution_radios_to_click(matches.get("radio_btn", []), screenshot)
+    fingerprint = tuple((int(box[0]), int(box[1])) for box in targets)
+    if targets and fingerprint == previous_targets:
+      # The same radios still match after being clicked: they are already
+      # selected, so stop clicking and scroll to the next section.
+      targets = []
+    previous_targets = fingerprint
+
+    if targets:
+      for box in targets:
+        x, y, w, h = box
+        device_action.click(target=(offset_x + x + w // 2, y + h // 2), text=f"Selected skill evolution at {box}.")
+        selected += 1
+        sleep(get_secs(0.3))
+      sleep(get_secs(0.5))
+      continue
+
+    # Nothing to select on screen: scroll down; stop when the list stops moving.
+    if scrolls >= EVOLUTION_MAX_SCROLLS:
+      warning("Scroll limit reached on the Skill Evolution screen.")
+      break
+    before = screenshot
+    bottom_x, bottom_y = constants.SKILL_SCROLL_BOTTOM_MOUSE_POS
+    no_fling_swipe((bottom_x, bottom_y), (bottom_x, bottom_y - EVOLUTION_SCROLL_STEP_PX))
+    scrolls += 1
+    previous_targets = None
+    sleep(get_secs(0.6))
+    after = device_action.screenshot()
+    if are_screenshots_same(before[:, 100:700], after[:, 100:700], diff_threshold=5):
+      debug("Reached the end of the skill evolution list.")
+      break
+
+  screenshot, matches = scan()
+  boxes = matches.get("confirm_btn")
+  if not boxes:
+    warning("Could not find the Skill Evolution Confirm button.")
+    return False
+  if not evolution_confirm_enabled(matches, screenshot):
+    warning("Skill evolution Confirm is still disabled, clicking it anyway.")
+  x, y, w, h = max(boxes, key=lambda box: box[1])
+  device_action.click(target=(offset_x + x + w // 2, y + h // 2), text="Confirmed skill evolutions.")
+  info(f"Selected {selected} skill evolution(s) and confirmed.")
+  # The confirmation can be followed by one or two tap-only result screens
+  # before the career rank screen. Advance them with safe taps (top-center,
+  # clear of buttons), stopping once the next navigation button appears.
+  for _ in range(4):
+    sleep(get_secs(0.8))
+    device_action.flush_screenshot_cache()
+    shot = device_action.screenshot()
+    if (device_action.match_template("assets/buttons/next_btn.png", shot, 0.8)
+        or device_action.match_template("assets/buttons/to_home.png", shot, 0.8)):
+      break
+    tap_to_advance()
+  return True
+
 def complete_career_sequence():
   # The screens after Complete Career vary a lot between runs, so react to
   # whatever button is on screen instead of a fixed step list: click the first
@@ -1134,12 +1271,14 @@ def complete_career_sequence():
     "retry": "assets/buttons/retry_btn.png",
     "close_btn": "assets/buttons/close_btn.png",
     "cancel_btn": "assets/buttons/cancel_btn.png",
+    "radio_btn": "assets/buttons/radio_btn.png",
   }
   offset_x = constants.GAME_WINDOW_REGION[0]
   deadline = time.time() + get_secs(180)
   finished = False
   previous_click = None
   same_clicks = 0
+  advance_taps = 0
 
   def click_box(box, name):
     x, y, w, h = box
@@ -1150,6 +1289,15 @@ def complete_career_sequence():
     device_action.flush_screenshot_cache()
     screenshot = device_action.screenshot()
     matches = device_action.multi_match_templates(templates, screenshot=screenshot, threshold=0.8)
+
+    # Skill Evolution screen (19.5): its Confirm starts disabled, so select the
+    # options before the generic chain can press it. Radio buttons only appear
+    # on this screen within the post-career flow.
+    if matches.get("radio_btn"):
+      if handle_skill_evolution():
+        advance_taps = 0
+        continue
+      return False
 
     # to_home is the end of the sequence (Career Complete screen).
     if matches.get("to_home"):
@@ -1182,6 +1330,7 @@ def complete_career_sequence():
         break
 
     if clicked:
+      advance_taps = 0
       if same_clicks > 20:
         warning(f"Clicked {clicked} more than 20 times without progress, continuing to the home wait.")
         break
@@ -1191,9 +1340,17 @@ def complete_career_sequence():
     # Nothing recognized: a popup may be covering the screen. The follow-trainer
     # popup (Cancel / Follow) is dismissed with Cancel.
     if matches.get("cancel_btn"):
+      advance_taps = 0
       info("Dismissing a popup with Cancel.")
       click_box(matches["cancel_btn"][0], "cancel_btn")
       sleep(get_secs(1))
+      continue
+    # Otherwise the game can sit on a tap-only screen (e.g. the skill evolution
+    # result after confirming). Advance it with safe taps, bounded per stall.
+    if advance_taps < MAX_ADVANCE_TAPS:
+      advance_taps += 1
+      tap_to_advance()
+      sleep(get_secs(0.8))
       continue
     sleep(0.5)
 
