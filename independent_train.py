@@ -2,57 +2,45 @@
 # Usage:
 #   py independent_train.py
 #   py independent_train.py --card "Card Name" --agenda 3
+#   py independent_train.py --card "Planned Perfection" --agenda 3 --debug 2 --save-images
 #
 # Portrait orientation only, designed for ADB (MumuPlayer), mirrors auto_misc.py's setup.
 # Runs indefinitely, one full career cycle after another. Screen numbers refer
 # to the screenshots in devtools/independent_flow; the whole loop lives in
 # run_career_cycle():
-#   1   home screen -> career button state (1B shows the Independent Training
-#       popup while a career is running/finished):
-#         Post-Career ribbon (training completed) -> popup -> Career button ->
-#         Complete Career screen -> finish the career,
-#         Training Independently ribbon (training running) -> popup -> OCR
-#         timer -> wait at the popup until it shows 0:00:00 (falls back to
-#         polling inside the training view),
-#         Career button (no training) -> start a new career
+#   1   home screen -> career button state (1B shows the Independent Training popup while a career is running/finished); unrecognized intro/notice screens are advanced with a safe-space tap:
+#         Post-Career ribbon (training completed) -> popup -> Career button -> Complete Career screen -> finish the career,
+#         Training Independently ribbon (training running) -> popup -> OCR timer -> wait at the popup until it shows 0:00:00 (interrupting popups are dismissed with their OK button; if the popup closes first, the overview/Complete Career screen is detected instead), Career button (no training) -> start a new career
 #   2   scenario selection -> next
 #   3   trainee selection -> next
 #   4   legacy selection -> next
 #   5   support formation (empty) -> friends card zone
-#   6   borrow card popup -> card picked via OCR search (--card name, scroll +
-#       refresh until found) or the first card with the last login banner
+#   6   borrow card popup -> card picked via OCR search (--card name, scroll + refresh until found) or the first card with the last login banner
 #   7   support formation (filled) -> start career
-#   8   final confirmation (initial) -> select independent training
-#       (if not selected) -> edit
+#   8   final confirmation (initial) -> select independent training (if not selected) -> edit
 #   9   agenda screen -> my agendas
 #   10  my agendas -> load list slot 1/2/3 (--agenda)
-#   11  agenda (filled): confirm the load (0, 1 or 2 popups: overwrite.png
-#       else close_btn.png), close the agenda screen
+#   11  agenda (filled): confirm the load (0, 1 or 2 popups: overwrite.png else close_btn.png), close the agenda screen
 #   12  final confirmation (filled) -> hit Start the moment it is reachable
-#   13  independent training: verify it actually began (the game can bounce
-#       back to the Support Formation screen right after Start!), then leave
-#       for the home screen via the Menu (13B: To Home) and wait at the
-#       Independent Training popup for the OCR timer to hit 0:00:00 (falls
-#       back to sleeping at the training view)
+#   13  independent training: verify it actually began (the game can bounce back to the Support Formation screen right after Start!), then leave for the home screen via the Menu (13B: To Home) and wait at the Independent Training popup for the OCR timer to hit 0:00:00 (a popup that closes first is caught by polling the completion screens)
 #   14  overview screen -> OK
-#   15  complete career screen -> spend all skill points (16-18: skill screen
-#       rounds, repeating while unspent points are detected):
-#       read SP counter (OCR), scan the whole list recording cost + gold flag +
-#       buy-list match, scroll back to top, then a two-tier greedy second pass:
-#       tier 1 buys every affordable skill from the stored buy list
-#       (config.json -> skill.skill_list), tier 2 maximizes the number of
-#       remaining skills bought (a gold skill's listed price includes the
-#       skill under it, which buying the gold auto-buys; if the base was picked
-#       as a cheaper single the plan upgrades it to the gold for the difference),
-#       the top of the list is reserved (pre-bought row 1 + 2 rows never bought)
+#   15  complete career screen -> spend all skill points (16-18: skill screen rounds, repeating while unspent points are detected): read SP counter (OCR), scan the whole list recording cost + gold flag + buy-list match, scroll back to top, then a two-tier greedy second pass: tier 1 buys every affordable skill from the stored buy list (config.json -> skill.skill_list), tier 2 maximizes the number of remaining skills bought (a gold skill's listed price includes the skill under it, which buying the gold auto-buys; if the base was picked as a cheaper single the plan upgrades it to the gold for the difference), the top of the list is reserved (pre-bought row 1 + 2 rows never bought)
 #   18  complete career (all points spent) -> Complete Career button
 #   19  complete career confirmation -> Finish
 #   20  career rank -> Next
-#   21  sparks, umamusume details, rating, rewards and the event reward
-#       screens: Confirm x2, Close, then an adaptive Next loop that dismisses
-#       the follow-trainer popup with Cancel when it appears, checks to_home
-#       each iteration and clicks it on the career complete screen
+#   21  sparks, umamusume details, rating, rewards and the event reward screens: reactive click chain (next / next2 / confirm / ok / retry / close, plus Cancel for the follow-trainer popup once past Finish) until to_home appears on the career complete screen
 #       (28) -> loop back to screen 1
+#
+#   TODO for later:
+#   - I want to save a screenshot of @devtools/independent_flow/21 - Sparks.jpg screen each run. It can be saved under log directory in a folder, last 20 screenshots are kept.
+#   - Get matching algorithm from events.py and replace the existing one.
+#   - assets/icons support_card_type'leri kullanarak sadece ilgili alanlari okuttur OCR'a sayfada
+#   - device_action_wrapper'da drag'i kullan swipe'i degil
+#   - locate_and_click - device_action_wrapper'den kullan
+#   - get_secs'den sonra sleep'lere gerek yok
+#   - skill_list_everything.json'da gene version olanlari alma - scrape_skilss.py ile ayiklanmis dosya yap
+#   - auto misc - lr_match'i kullan step yerine
+#   -  [INFO] Pressing Next (3). > [INFO] No more Next buttons visible, looking for to_home. /// It should click close instead
 
 import argparse
 import os
@@ -75,12 +63,15 @@ import core.bot as bot
 from PIL import Image
 from core.ocr import get_reader, extract_text, extract_number, extract_allowed_text
 from core.recognizer import compare_brightness
-from utils.screenshot import enhanced_screenshot, are_screenshots_same
+from utils.screenshot import enhanced_screenshot, are_screenshots_same, enhance_image_for_ocr
 import utils.adb_actions as adb_actions
 from utils.adb_actions import init_adb
+from adbutils import adb
+from adbutils.errors import AdbError
 from utils.log import info, warning, error, debug, args, init_logging
 from utils.tools import sleep, get_secs
 from rapidfuzz import fuzz
+from core.events import find_best_match
 
 config.reload_config()
 init_logging()
@@ -161,6 +152,37 @@ def focus_umamusume():
     return False
   return True
 
+def adb_alive():
+  # Cheap liveness probe: is our serial still listed as a ready device?
+  # adb.list() only queries the local ADB server (no device round-trip).
+  if not bot.use_adb:
+    return True
+  try:
+    return any(entry.serial == bot.device_id and entry.state == "device" for entry in adb.list())
+  except Exception:
+    return False
+
+def recover_adb_connection(timeout_s=5 * 3):
+  # The emulator can be closed/restarted mid-run: wait for its ADB serial to
+  # come back, then rebind the module-level device handle. True when usable.
+  deadline = time.time() + timeout_s
+  attempts = 0
+  while time.time() < deadline and bot.is_bot_running:
+    attempts += 1
+    try:
+      adb.connect(bot.device_id, timeout=5)
+    except Exception:
+      pass
+    if adb_alive():
+      adb_actions.device = adb.device(bot.device_id)
+      device_action.flush_screenshot_cache()
+      info("ADB connection restored.")
+      return True
+    if attempts == 1 or attempts % 3 == 0:
+      warning(f"ADB device {bot.device_id} is not available, retrying...")
+    time.sleep(10)
+  return False
+
 # ---------------------------------------------------------------------------
 # Launch parameters (own parser, doesn't interfere with utils.log's args)
 # ---------------------------------------------------------------------------
@@ -218,7 +240,9 @@ def game_window_ltrb():
   return constants.GAME_WINDOW_BBOX
 
 MAX_CARD_CYCLES = 75          # refresh cycles before giving up on a card
+MAX_ADVANCE_TAPS = 20         # safe-space taps allowed per blocked screen before giving up
 CARD_NAME_MATCH_THRESHOLD = 0.75  # rapidfuzz ratio required to accept an OCR name match
+CARD_OCR_DEBUG_TOP_N = 20      # closest OCR readouts logged when a card name does not match
 
 # Skill screen ("Learn") constants, measured on a 800x1080 portrait screenshot.
 SKILL_SP_OFFSETS = (535, 332, -155, -698)  # SP counter, offsets relative to GAME_WINDOW_BBOX
@@ -312,6 +336,18 @@ def dismiss_popups(max_rounds=3):
       break
   return any_clicked
 
+def tap_to_advance():
+  # Universal "next" for story/dialogue/notice screens that have no template:
+  # the game advances them on any tap, so tap the main bot's safe space
+  # (top-center, deliberately clear of buttons). Only call this once the known
+  # navigation buttons and popups have all been ruled out, and cap the
+  # caller's own tap count.
+  if not bot.is_bot_running:
+    return False
+  device_action.click(target=constants.SAFE_SPACE_MOUSE_POS)
+  debug("Tapped the safe space to advance an unrecognized screen.")
+  return True
+
 def wait_for_and_click(img_path, timeout_s=20, region_ltrb=None, settle=0.5):
   deadline = time.time() + timeout_s
   while time.time() < deadline:
@@ -326,28 +362,6 @@ def wait_for_and_click(img_path, timeout_s=20, region_ltrb=None, settle=0.5):
 def click_back_btn():
   # Click the bottom-screen back button (exits the skill screen).
   return device_action.locate_and_click("assets/buttons/back_btn.png", min_search_time=get_secs(3), region_ltrb=constants.SCREEN_BOTTOM_BBOX)
-
-def locate_grayscale(img_path, threshold=0.85, min_search_time=0.0, region_ltrb=None):
-  # Grayscale matching for UI on animated backgrounds, where the button tint shifts and color matching only scores ~0.7 (e.g. the Complete Career screen).
-  region = region_ltrb or game_window_ltrb()
-  start_time = time.time()
-  while True:
-    device_action.flush_screenshot_cache()
-    screenshot = device_action.screenshot(region_ltrb=region)
-    boxes = device_action.match_template(img_path, screenshot, threshold=threshold, grayscale=True)
-    if boxes:
-      x, y, w, h = boxes[0]
-      return (x + region[0] + w // 2, y + region[1] + h // 2)
-    if time.time() - start_time >= min_search_time:
-      return None
-    sleep(0.5)
-
-def locate_grayscale_and_click(img_path, threshold=0.85, min_search_time=0.5, region_ltrb=None):
-  coordinates = locate_grayscale(img_path, threshold=threshold, min_search_time=min_search_time, region_ltrb=region_ltrb)
-  if coordinates:
-    device_action.click(target=coordinates)
-    return True
-  return False
 
 # ---------------------------------------------------------------------------
 # Card selection helpers
@@ -366,29 +380,38 @@ def strip_bracket_artifacts(text):
 
 def ocr_find_card(screenshot_img, card_name):
   # OCR the card list, return (x, y, matched_text, score) of the best name match or None. Coordinates are relative to the passed screenshot.
-  reader = get_reader()
-  results = reader.readtext(
-    screenshot_img,
-    allowlist="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-'&.! ",
-  )
-  target = normalize_name(card_name)
-  best = None
-  best_score = 0.0
-  for quad, text, confidence in results:
-    normalized = normalize_name(text)
-    # Score both the raw read and the bracket-stripped one: stripping helps
-    # short names most, while the raw read protects legit artifact initials
-    # (e.g. "Ivy" -> "lIvy").
-    stripped = normalize_name(strip_bracket_artifacts(text))
-    score = max(fuzz.ratio(target, normalized), fuzz.ratio(target, stripped)) / 100.0
-    if score > best_score:
-      best_score = score
-      best = (quad, text)
-  if best and best_score >= CARD_NAME_MATCH_THRESHOLD:
-    quad, text = best
-    xs = [point[0] for point in quad]
-    ys = [point[1] for point in quad]
-    return (int(sum(xs) / 4), int(sum(ys) / 4)), text, best_score
+  icon_matches = device_action.multi_match_templates(constants.SUPPORT_ICONS, screenshot_img, threshold=0.8, template_scaling=0.88)
+  all_matches = []
+  for match_category in icon_matches.values():
+    for match in match_category:
+      all_matches.append(match)
+  results = []
+  for match in all_matches:
+    match_dict = {
+      "match":match,
+      "card_name":"",
+      #for now we don't need support_name but it could be useful later. DO NOT DELETE
+      "support_name":""
+    }
+    cut_screenshot = device_action.screenshot(region_xywh=(match[0]+35, match[1]+35, 430, 25))
+    cut_screenshot = enhance_image_for_ocr(cut_screenshot, resize_factor=3, binarize_threshold=None)
+    match_dict["card_name"]=extract_text(cut_screenshot)
+
+    #for now we don't need support_name but it could be useful later. DO NOT DELETE
+    #cut_screenshot = device_action.screenshot(region_xywh=(match[0]+35, match[1]+60, 430, 25))
+    #cut_screenshot = enhance_image_for_ocr(cut_screenshot, resize_factor=3, binarize_threshold=None)
+    #match_dict["support_name"]=extract_text(cut_screenshot)
+    results.append(match_dict)
+  
+  sorted_texts = [{"event_name": item["card_name"]} for item in results]
+  result = find_best_match(card_name, sorted_texts)
+  if result[1] <= CARD_NAME_MATCH_THRESHOLD:
+    #return none here because of dumbass AI code
+    return None
+  for item in results:
+    if result[0] == item["card_name"]:
+      return (item["match"][0], item["match"][1]), result[0], result[1]
+  #should not happen
   return None
 
 def card_list_page_changed(before, after):
@@ -401,8 +424,11 @@ def scroll_card_list():
   device_action.flush_screenshot_cache()
   before = device_action.screenshot()
   x, y = game_window_ltrb()[0], game_window_ltrb()[1]
-  device_action.swipe((x + 400, y + 880), (x + 400, y + 480), duration=0.4)
-  sleep(0.6)
+  #shortened distance because some cards were halfway through the text on the bottom of the screen
+  #then at the end of swipe they were halfway through the text on the top of the screen
+  device_action.swipe((x + 400, y + 820), (x + 400, y + 470), duration=0.4)
+  #0.6 is not enough time for the swipe action's inertia to finish, so making this 1
+  sleep(1)
   device_action.flush_screenshot_cache()
   after = device_action.screenshot()
   return card_list_page_changed(before, after)
@@ -560,7 +586,7 @@ def reopen_skill_screen(pages=0):
   # Back out and reopen the skill screen (much faster than scrolling back up); falls back to scrolling to the top. True when the skill screen is open.
   click_back_btn()
   sleep(get_secs(1))
-  if locate_grayscale_and_click("assets/buttons/complete_career_skills_btn.png", min_search_time=get_secs(5)):
+  if device_action.locate_and_click("assets/buttons/complete_career_skills_btn.png", min_search_time=get_secs(5)):
     sleep(get_secs(1))
     debug("Skill screen reopened, list back at the top.")
     return True
@@ -630,7 +656,7 @@ def plan_purchases(entries, skill_points):
   info(f"Purchase plan: {sum(len(item['names']) for item in picks)} skills ({wanted_count} from the buy list) "
        f"for {spent} SP, {remaining} SP left over.")
   for item in picks:
-    chain = " (gold, base auto-bought)" if item["successor"] else ""
+    chain = " (gold skill; base auto-bought)" if item["successor"] else ""
     info(f"  Plan: {', '.join(item['names'])} for {item['cost']} SP{chain}.")
   return picks
 
@@ -757,66 +783,111 @@ def print_progress(slept, total_seconds):
   print(f"Time Left: {color}{minutes_left:02d} Minutes{PROGRESS_RESET}")
   print(f"{PROGRESS_RESET}{bar}{PROGRESS_RESET}")
 
-def sleep_through_training(minutes=50):
-  # Sleep through the 50-minute training with a progress display. Raw time.sleep on purpose: SLEEP_TIME_MULTIPLIER must not scale a real wait.
-  total_seconds = minutes * 60
-  info(f"Training is running, sleeping for {minutes} minutes.")
-  last_minute = None
-  slept = 0
-  while slept < total_seconds:
-    if not bot.is_bot_running:
-      return
-    chunk = min(15, total_seconds - slept)
-    time.sleep(chunk)
-    slept += chunk
-    minutes_left = (total_seconds - slept) // 60
-    if minutes_left != last_minute:
-      last_minute = minutes_left
-      print_progress(slept, total_seconds)
-
 # ---------------------------------------------------------------------------
 # Independent Training popup (OCR timer wait)
 # ---------------------------------------------------------------------------
 # The popup is located via its green header banner; the "Time Left" text sits
 # at a fixed offset from it (offsets measured on the popup screenshot: reads
-# "0:37:57 left", region x 480-645, y 578-622 for a banner at (238, 322)).
-POPUP_TIMER_OFFSETS = (78, 231, 243, 275)  # timer region relative to the banner center
+# "0:37:57 left", region x 480-645, y 578-622 for a banner at (402, 347)).
+POPUP_TIMER_OFFSETS = (78, 231, 243, 275)
 
 def read_popup_time_left():
-  # OCR the "0:37:57 left" text on the Independent Training popup. Returns
-  # seconds left, or None when the popup or its timer isn't found/readable.
-  banner = locate_grayscale(flow_templates["independent_training_popup"], min_search_time=get_secs(2))
-  if not banner:
-    debug("Independent Training popup not found.")
-    return None
-  cx, cy = banner
-  x1, y1, x2, y2 = POPUP_TIMER_OFFSETS
-  device_action.flush_screenshot_cache()
-  img = device_action.screenshot(region_ltrb=(cx + x1, cy + y1, cx + x2, cy + y2))
-  text = extract_allowed_text(Image.fromarray(img), allowlist="0123456789:")
-  match = re.search(r"(\d+):(\d+):(\d+)", text)
-  if not match:
-    debug(f"Popup timer OCR read: {text!r}")
-    return None
-  h, m, s = (int(part) for part in match.groups())
-  return h * 3600 + m * 60 + s
+  # OCR the "Time Left" timer on the main-menu Independent Training popup. The
+  # popup may be unreadable while it is transitioning/loading, so retry every
+  # second for up to 15 seconds. Returns seconds left, or None when unreadable.
+  deadline = time.time() + 15
+  while True:
+    banner = device_action.locate(flow_templates["independent_training_popup"], min_search_time=0)
+    if banner:
+      cx, cy = banner
+      x1, y1, x2, y2 = POPUP_TIMER_OFFSETS
+      device_action.flush_screenshot_cache()
+      img = device_action.screenshot(region_ltrb=(cx + x1, cy + y1, cx + x2, cy + y2))
+      text = extract_allowed_text(Image.fromarray(img), allowlist="0123456789:")
+      match = re.search(r"(\d+):(\d+):(\d+)", text)
+      if match:
+        h, m, s = (int(part) for part in match.groups())
+        return h * 3600 + m * 60 + s
+      debug(f"Popup timer OCR read: {text!r}")
+    if time.time() >= deadline or not bot.is_bot_running:
+      return None
+    time.sleep(1)
 
-def wait_independent_training_popup(max_wait_s=55 * 60):
-  # Wait at the Independent Training popup until the training ends: OCR the
-  # time left once, sleep the countdown in real time, then confirm "0:00:00"
-  # with a second read. A mismatched confirm loops into a fresh read (bounded
-  # by max_wait_s). True when the timer confirmed zero.
+def dismiss_popup_ok():
+  # Dismiss a system popup covering the training popup with its OK button
+  # (ok_2_btn first, then ok_btn). Only OK buttons are pressed on purpose:
+  # the training popup itself has a Cancel button that must never be clicked
+  # here, and generic dismiss_popups() would also click it.
+  for name in ("ok_2_btn", "ok_btn"):
+    if device_action.locate_and_click(dismiss_templates[name], min_search_time=get_secs(1), region_ltrb=game_window_ltrb()):
+      info(f"Dismissed an interrupting popup with {name}.")
+      sleep(get_secs(1))
+      return True
+  return False
+
+def poll_training_completion_state(timeout_s=60):
+  # The popup can close as the timer hits zero, before the confirm OCR read.
+  # Poll the screens that follow a finished training for a short grace period
+  # so the wait does not abort mid-transition. Returns "overview", "complete",
+  # "post_career", "home" or None.
+  deadline = time.time() + timeout_s
+  while time.time() < deadline:
+    if not bot.is_bot_running:
+      return None
+    device_action.flush_screenshot_cache()
+    if device_action.locate(flow_templates["independent_training_popup"], min_search_time=0):
+      # Still open: the screens behind it are not actionable, so this is not
+      # the popup-closed case (the caller retries or fails as before).
+      return None
+    if device_action.locate(flow_templates["overview"], min_search_time=0):
+      info("Training overview screen detected after the popup closed.")
+      return "overview"
+    if device_action.locate(flow_templates["complete_career_btn"], min_search_time=0):
+      info("Complete Career screen detected after the popup closed.")
+      return "complete"
+    state = detect_career_state(min_search=0)
+    if state == "post_career":
+      info("Home screen with the Post-Career ribbon detected after the popup closed.")
+      return "post_career"
+    if state == "career_btn":
+      info("Home screen detected with no career running after the popup closed.")
+      return "home"
+    sleep(1)
+  return None
+
+def wait_independent_training_popup(max_wait_s=51 * 60):
+  # Wait at the main-menu Independent Training popup until the training ends:
+  # OCR the time left, sleep the countdown in real time (never past max_wait_s),
+  # then confirm "0:00:00" with a second read. An interrupting popup that
+  # covers the timer is dismissed with its OK button and the read retried; a
+  # mismatched confirm loops into a fresh read. Returns "zero" when the timer
+  # confirmed zero, the completion state when the popup closed first
+  # ("overview", "complete", "post_career", "home"), or None on failure.
   deadline = time.time() + max_wait_s
   while time.time() < deadline:
     if not bot.is_bot_running:
-      return False
+      return None
     seconds_left = read_popup_time_left()
+    if not bot.is_bot_running:
+      return None
     if seconds_left is None:
-      warning("Could not read the time left on the Independent Training popup.")
-      return False
+      if dismiss_popup_ok():
+        continue
+      if device_action.locate(flow_templates["independent_training_popup"], min_search_time=0):
+        warning("Could not read the time left on the Independent Training popup.")
+        return None
+      # The popup is gone: the training may have finished (handled by
+      # poll_training_completion_state) or the screen changed under us (e.g.
+      # the emulator was restarted). Restart the cycle to re-detect it.
+      state = poll_training_completion_state()
+      if state:
+        return state
+      warning("Independent Training popup is gone, restarting the cycle to re-detect the screen.")
+      return "restarted"
     if seconds_left <= 0:
       info("Independent Training popup shows 0:00:00 left, training finished.")
-      return True
+      return "zero"
+    info(f"Independent Training popup shows {seconds_left // 60}m {seconds_left % 60}s left, waiting at the popup.")
     # Real-time countdown with the same progress display the fresh-start path
     # uses; +5s buffer covers the OCR reads' own duration. Raw time.sleep on
     # purpose: SLEEP_TIME_MULTIPLIER must not scale a real-time wait.
@@ -825,7 +896,12 @@ def wait_independent_training_popup(max_wait_s=55 * 60):
     last_minute = total // 60
     slept = 0
     while slept < total and bot.is_bot_running:
-      chunk = min(15, total - slept)
+      # Never sleep past the overall deadline: an OCR over-read (or a system
+      # sleep that jumped the wall clock) must not strand the wait for hours.
+      remaining_budget = int(max(0, deadline - time.time()))
+      if remaining_budget <= 0:
+        break
+      chunk = min(15, total - slept, remaining_budget)
       time.sleep(chunk)
       slept += chunk
       minutes_left = (total - slept) // 60
@@ -833,86 +909,35 @@ def wait_independent_training_popup(max_wait_s=55 * 60):
         last_minute = minutes_left
         print_progress(slept, total)
     confirm = read_popup_time_left()
-    if confirm is None:
-      warning("Could not re-read the popup timer to confirm the countdown.")
-      return False
-    if confirm > 0:
-      warning(f"Popup timer still shows {confirm}s left after the countdown, re-reading.")
-  warning("Popup countdown did not reach zero in time.")
-  return False
-
-def wait_for_training_completion(timeout_s=900):
-  # After the training finishes the game may land on the overview, the Complete Career screen directly or the home screen; transitions can take minutes, so poll until a known state is confirmed. Returns "overview", "complete", "post_career", "home" (career already fully collected) or None.
-  deadline = time.time() + timeout_s
-  while time.time() < deadline:
-    device_action.flush_screenshot_cache()
     if not bot.is_bot_running:
       return None
-    if locate_grayscale(flow_templates["overview"], min_search_time=0):
-      info("Training overview screen detected.")
-      return "overview"
-    if locate_grayscale(flow_templates["complete_career_btn"], min_search_time=0):
-      info("Complete Career screen detected (training done, skipped overview).")
-      return "complete"
-    if locate_grayscale(flow_templates["start_btn"], min_search_time=0) or \
-       locate_grayscale(flow_templates["start_career_button"], min_search_time=0):
-      warning("Career setup screen detected while waiting for the training to finish (bounced session).")
-      return "bounced"
-    if locate_grayscale(flow_templates["independent_training_banner"], min_search_time=0):
-      debug("Independent Training view still on screen, training not finished yet.")
-    state = detect_career_state(min_search=0)
-    if state == "post_career":
-      info("Home screen with the Post-Career ribbon detected (training done).")
-      return "post_career"
-    if state == "career_btn":
-      info("Home screen detected with no career running.")
-      return "home"
-    if state == "training_independently":
-      debug("Training Independently ribbon still visible, training not finished yet.")
-    sleep(1)
-  error(f"No known training-completion state appeared within {timeout_s} seconds.")
+    if confirm is None:
+      if dismiss_popup_ok():
+        continue
+      if device_action.locate(flow_templates["independent_training_popup"], min_search_time=0):
+        warning("Could not re-read the popup timer to confirm the countdown.")
+        return None
+      # The popup closed before the confirm read: treat a following completion
+      # screen as success instead of aborting the cycle.
+      state = poll_training_completion_state()
+      if state:
+        return state
+      warning("Independent Training popup is gone after the countdown, restarting the cycle to re-detect the screen.")
+      return "restarted"
+    debug(f"Popup timer re-read after the countdown: {confirm}s left.")
+    if confirm <= 0:
+      info("Independent Training popup shows 0:00:00 left, training finished.")
+      return "zero"
+    warning(f"Popup timer still shows {confirm}s left after the countdown, re-reading.")
+  warning("Popup countdown did not reach zero in time.")
   return None
-
-def handle_in_progress_training():
-  # A training is already running (Training Independently popup): poll every 30s for up to 50 minutes, then proceed with the post-training flow.
-  max_wait = 50 * 60
-  interval = 30
-  polls = max_wait // interval
-  info(f"Independent training in progress. Polling every {interval}s for up to {max_wait}s.")
-
-  for i in range(1, polls + 1):
-    if not bot.is_bot_running:
-      return False
-    remaining = max_wait - (i - 1) * interval
-    info(f"Poll {i}/{polls} — waiting {interval}s ({remaining // 60}min remaining max).")
-    sleep(interval)
-    device_action.flush_screenshot_cache()
-    if locate_grayscale(flow_templates["independent_training_banner"], min_search_time=0):
-      debug("Independent Training view still on screen, training not finished yet.")
-    # Check whether the career has ended
-    if locate_grayscale(flow_templates["complete_career_btn"], min_search_time=get_secs(2)):
-      info("Complete Career screen detected — training done.")
-      break
-    if locate_grayscale(flow_templates["overview"], min_search_time=get_secs(2)):
-      info("Overview screen detected — training done.")
-      wait_for_and_click("assets/buttons/ok_btn.png", timeout_s=get_secs(15))
-      break
-    if locate_grayscale(flow_templates["post_career"], min_search_time=get_secs(2)):
-      info("Post-Career button detected — training done, opening its popup.")
-      open_post_career_popup()
-      break
-  else:
-    warning("Polling exhausted after 50 minutes, proceeding anyway.")
-
-  info("Finishing the completed career.")
-  return complete_career()
 
 def click_popup_career_button(timeout_s=20):
   # Press the popup's green Career button until it leaves the screen: a tap during the popup's entrance animation can be swallowed, so keep pressing. False when the button never appeared or never left.
   deadline = time.time() + timeout_s
   clicks = 0
   while time.time() < deadline:
-    if locate_grayscale_and_click(flow_templates["career_independent_btn"], min_search_time=get_secs(1)):
+    if device_action.locate_and_click(flow_templates["career_independent_btn"], min_search_time=get_secs(1)):
       clicks += 1
       debug(f"Pressed the popup Career button (attempt {clicks}).")
       sleep(get_secs(1.5))
@@ -929,7 +954,7 @@ def click_popup_career_button(timeout_s=20):
 
 def open_post_career_popup(timeout_s=20):
   # Click the Post-Career ribbon, then the popup's Career button. True when the popup button was clicked (navigation is verified by the caller).
-  if not locate_grayscale_and_click(flow_templates["post_career"], min_search_time=get_secs(2)):
+  if not device_action.locate_and_click(flow_templates["post_career"], min_search_time=get_secs(2)):
     warning("Could not click the Post-Career button.")
     return False
   return click_popup_career_button(timeout_s)
@@ -940,14 +965,14 @@ def ensure_complete_career_screen(timeout_s=120):
   retries = 0
   while time.time() < deadline:
     device_action.flush_screenshot_cache()
-    if locate_grayscale(flow_templates["overview"], min_search_time=0):
+    if device_action.locate(flow_templates["overview"], min_search_time=0):
       info("Training overview screen detected, clicking OK.")
       wait_for_and_click("assets/buttons/ok_btn.png", timeout_s=get_secs(15))
-    if locate_grayscale(flow_templates["complete_career_btn"], min_search_time=0):
+    if device_action.locate(flow_templates["complete_career_btn"], min_search_time=0):
       # Confirm after a settle pause: right after navigation the screen can
       # still be covered by a transition overlay.
       sleep(get_secs(2))
-      if locate_grayscale(flow_templates["complete_career_btn"], min_search_time=0):
+      if device_action.locate(flow_templates["complete_career_btn"], min_search_time=0):
         return True
     if detect_career_state(min_search=0) == "post_career":
       if retries >= 3:
@@ -976,37 +1001,57 @@ def handle_post_career_state():
   info("Finished the leftover career, restarting the cycle.")
   return True
 
-def handle_training_independently_state():
-  # Training Independently ribbon: a training is running. Open its popup and
-  # wait there for the OCR timer to hit zero (saves sitting on the resource-
-  # heavy training view). Falls back to polling inside the training view when
-  # the popup timer can't be read.
-  info("Career state: Training Independently (training in progress).")
-  if not locate_grayscale_and_click(flow_templates["training_independently"], min_search_time=get_secs(2)):
-    warning("Could not click the Training Independently button.")
+def finish_from_training_popup():
+  # Wait on the main-menu Independent Training popup timer, then finish the
+  # career from whatever state the wait left us in.
+  result = wait_independent_training_popup()
+  if not result:
     return False
-  if wait_independent_training_popup():
-    # Training done: the popup's Career button now leads to the overview /
-    # Complete Career screen (same path as the Post-Career popup).
-    if not click_popup_career_button():
-      return False
+  if result == "restarted":
+    # The screen changed under us (e.g. the emulator restarted): let the caller
+    # restart the cycle so the current screen is re-detected.
+    return True
+  if result == "post_career":
+    info("Training finished and the career already ended; handling the Post-Career state.")
+    return handle_post_career_state()
+  if result == "home":
+    info("Training finished and the career is already collected; starting the next cycle.")
+    return True
+  if result != "zero":
+    # The popup closed before the confirm read and the game already moved on
+    # (overview / Complete Career screen): continue from there.
     if not ensure_complete_career_screen():
-      error("Complete Career screen did not appear after the popup's Career button.")
+      error("Complete Career screen did not appear after the popup closed.")
       return False
     info("Complete Career screen reached, finishing the leftover career.")
     return complete_career(screen_verified=True)
-  # Fallback: enter the training view and poll as before.
-  click_popup_career_button()  # best effort: enter the training view
-  info("Waiting for the training to finish.")
-  if not handle_in_progress_training():
+  # Popup still open at 0:00:00: its Career button leads to the overview /
+  # Complete Career screen (same path as the Post-Career popup).
+  if not click_popup_career_button():
     return False
-  info("Training finished, restarting the cycle.")
-  return True
+  if not ensure_complete_career_screen():
+    error("Complete Career screen did not appear after the popup's Career button.")
+    return False
+  info("Complete Career screen reached, finishing the leftover career.")
+  return complete_career(screen_verified=True)
+
+def handle_training_independently_state():
+  # Training Independently ribbon: a training is running. Open its popup and
+  # wait there for the OCR timer to hit zero (saves sitting on the resource-
+  # heavy training view; no polling needed since the timer is read directly).
+  info("Career state: Training Independently (training in progress).")
+  if not device_action.locate_and_click(flow_templates["training_independently"], min_search_time=get_secs(2)):
+    # The popup may already be open (e.g. after an emulator restart); continue
+    # on it instead of failing.
+    if not device_action.locate(flow_templates["independent_training_popup"], min_search_time=0):
+      warning("Could not click the Training Independently button.")
+      return False
+  return finish_from_training_popup()
 
 def unspent_skill_points_visible(attempts=3):
   # Check for the unspent-points exclamation mark, retrying a few times: the icon can appear with a short animation.
   for attempt in range(1, attempts + 1):
-    if locate_grayscale("assets/ui/skill_exclamation.png", min_search_time=get_secs(2)):
+    if device_action.locate("assets/ui/skill_exclamation.png", min_search_time=get_secs(2)):
       return True
     if attempt < attempts:
       sleep(get_secs(1.5))
@@ -1026,7 +1071,7 @@ def spend_all_skill_points(max_rounds=5, screen_verified=False):
       debug("No unspent skill points detected.")
       return True
     info(f"Unspent skill points detected, opening the skill screen.")
-    if not locate_grayscale_and_click("assets/buttons/complete_career_skills_btn.png", min_search_time=get_secs(5)):
+    if not device_action.locate_and_click("assets/buttons/complete_career_skills_btn.png", min_search_time=get_secs(5)):
       warning("Could not find the Skills button on the Complete Career screen.")
       return False
     if round_num == 1:
@@ -1051,77 +1096,114 @@ def detect_career_state(min_search=0.5):
       return name
   return None
 
-def complete_career_sequence():
-  # Finish -> Next -> Confirm x2 -> Close -> adaptive Next/to_home loop (the number of Next screens varies) until the home screen is reached.
-  deadline = time.time() + get_secs(120)
-
-  
-  # 0. Complete Career button
-  info("Completing Career.")
-  if not wait_for_and_click("assets/buttons/complete_career_btn.png", timeout_s=get_secs(20)):
-    warning("Finish button not found, trying to continue anyway.")
-    
-  # 1. Finish
-  info("Pressing Finish.")
-  if not wait_for_and_click("assets/buttons/Finish.png", timeout_s=get_secs(20)):
-    warning("Finish button not found, trying to continue anyway.")
-
-  # 2. Click Next
-  info("Pressing Next.")
-  if not wait_for_and_click("assets/buttons/next_btn.png", timeout_s=get_secs(20)):
-    warning("Next button not found after Finish.")
-
-  # 3. Click Confirm twice
-  for i in range(1, 3):
-    info(f"Pressing Confirm ({i}/2).")
-    if not wait_for_and_click("assets/buttons/confirm_btn.png", timeout_s=get_secs(15)):
-      warning(f"Confirm button ({i}/2) not found.")
-
-  # 4. Click Close
-  info("Pressing Close.")
-  if not wait_for_and_click("assets/buttons/close_btn.png", timeout_s=get_secs(15)):
-    warning("Close button not found.")
-
-  # 5. Adaptive Next/to_home loop: click Next while it's visible, but also
-  #    check for to_home on every iteration so we don't waste time when the
-  #    Next screens have ended. Up to 15 Next clicks to avoid infinite loops.
-  next_count = 0
-  home_clicked = False
-  while next_count < 15 and time.time() < deadline:
+def detect_home_state(min_search_time=2.0):
+  # Check all three home career-button states on one screenshot: much faster
+  # than three sequential locate() searches when only one is present. Returns
+  # the state name or None. min_search_time lets a transition settle.
+  templates = {
+    "post_career": flow_templates["post_career"],
+    "training_independently": flow_templates["training_independently"],
+    "career_btn": flow_templates["career_btn"],
+  }
+  deadline = time.time() + get_secs(min_search_time)
+  while True:
     device_action.flush_screenshot_cache()
-    # A follow-trainer popup (Cancel / Follow) can interrupt the reward
-    # screens and intercepts clicks to everything behind it, so Cancel is
-    # checked before any other button.
-    if device_action.locate_and_click("assets/buttons/cancel_btn.png", min_search_time=get_secs(1), region_ltrb=game_window_ltrb()):
-      info("Follow-trainer popup dismissed with Cancel.")
+    screenshot = device_action.screenshot(region_ltrb=game_window_ltrb())
+    matches = device_action.multi_match_templates(templates, screenshot=screenshot, threshold=0.8)
+    for name in ("post_career", "training_independently", "career_btn"):
+      if matches.get(name):
+        return name
+    if time.time() >= deadline:
+      return None
+    sleep(0.5)
+
+def complete_career_sequence():
+  # The screens after Complete Career vary a lot between runs, so react to
+  # whatever button is on screen instead of a fixed step list: click the first
+  # recognized button in priority order until to_home appears (screen 28).
+  # Cancel is only allowed after Finish: the Complete Career confirmation
+  # (screen 19) has its own Cancel, and clicking that would abort the career.
+  templates = {
+    "to_home": "assets/buttons/to_home.png",
+    "complete_career_btn": "assets/buttons/complete_career_btn.png",
+    "finish": "assets/buttons/Finish.png",
+    "next": "assets/buttons/next_btn.png",
+    "next2": "assets/buttons/next2_btn.png",
+    "confirm": "assets/buttons/confirm_btn.png",
+    "ok_btn": "assets/buttons/ok_btn.png",
+    "retry": "assets/buttons/retry_btn.png",
+    "close_btn": "assets/buttons/close_btn.png",
+    "cancel_btn": "assets/buttons/cancel_btn.png",
+  }
+  offset_x = constants.GAME_WINDOW_REGION[0]
+  deadline = time.time() + get_secs(180)
+  finished = False
+  previous_click = None
+  same_clicks = 0
+
+  def click_box(box, name):
+    x, y, w, h = box
+    device_action.click(target=(offset_x + x + w // 2, y + h // 2), text=f"Clicked {name} match: {box}")
+
+  info("Completing Career.")
+  while time.time() < deadline:
+    device_action.flush_screenshot_cache()
+    screenshot = device_action.screenshot()
+    matches = device_action.multi_match_templates(templates, screenshot=screenshot, threshold=0.8)
+
+    # to_home is the end of the sequence (Career Complete screen).
+    if matches.get("to_home"):
+      info("Home button found, returning home.")
+      click_box(matches["to_home"][0], "to_home")
+      break
+
+    # Before Finish only the career-completion buttons are safe to click.
+    if not finished:
+      order = ("complete_career_btn", "finish")
+    else:
+      # Finish stays ahead of Cancel: a swallowed Finish tap leaves the
+      # confirmation up, and Cancel there would abort the career.
+      order = ("next", "next2", "confirm", "ok_btn", "retry", "close_btn", "finish", "cancel_btn")
+
+    clicked = None
+    for name in order:
+      boxes = matches.get(name)
+      if boxes:
+        clicked = name
+        if name == previous_click:
+          same_clicks += 1
+        else:
+          previous_click = name
+          same_clicks = 1
+        info(f"Pressing {name}." if same_clicks == 1 else f"Pressing {name} ({same_clicks}).")
+        click_box(boxes[0], name)
+        if name == "finish":
+          finished = True
+        break
+
+    if clicked:
+      if same_clicks > 20:
+        warning(f"Clicked {clicked} more than 20 times without progress, continuing to the home wait.")
+        break
       sleep(get_secs(1))
       continue
-    # Check for to_home first — it may appear on the same frame as the last Next
-    if device_action.locate_and_click("assets/buttons/to_home.png", min_search_time=get_secs(1), region_ltrb=game_window_ltrb()):
-      info("Home button found, returning home.")
-      home_clicked = True
-      break
-    if device_action.locate_and_click("assets/buttons/next_btn.png", min_search_time=get_secs(1), region_ltrb=game_window_ltrb()):
-      next_count += 1
-      info(f"Pressing Next ({next_count}).")
+
+    # Nothing recognized: a popup may be covering the screen. The follow-trainer
+    # popup (Cancel / Follow) is dismissed with Cancel.
+    if matches.get("cancel_btn"):
+      info("Dismissing a popup with Cancel.")
+      click_box(matches["cancel_btn"][0], "cancel_btn")
       sleep(get_secs(1))
       continue
     sleep(0.5)
-  if not home_clicked:
-    if next_count >= 15:
-      warning("Reached max Next clicks, falling back to to_home.")
-    else:
-      info("No more Next buttons visible, looking for to_home.")
-    if not wait_for_and_click("assets/buttons/to_home.png", timeout_s=get_secs(10)):
-      warning("to_home button not found.")
 
-  # 6. Keep trying to reach home screen, dismissing popups along the way
-  while time.time() < deadline:
-    device_action.flush_screenshot_cache()
-    if detect_career_state() is not None:
+  # Wait for the home screen, dismissing any leftover popups.
+  home_deadline = time.time() + get_secs(60)
+  while time.time() < home_deadline:
+    if detect_home_state(min_search_time=0):
       info("Home screen reached after career completion.")
       return True
-    dismiss_popups(max_rounds=3)
+    dismiss_popups(max_rounds=1)
     sleep(0.5)
 
   warning("Did not reach home screen within timeout, continuing anyway.")
@@ -1137,27 +1219,31 @@ def complete_career(screen_verified=False):
 # Flow steps
 # ---------------------------------------------------------------------------
 def step_reach_home():
-  # Wait until the home screen shows one of the three career button states, actively navigating back when needed.
-  home_states = (flow_templates["post_career"], flow_templates["training_independently"], flow_templates["career_btn"])
+  # Wait until the home screen shows one of the three career button states,
+  # actively navigating back when needed. When every known navigation button
+  # and popup fails, a bounded safe-space tap advances unrecognized
+  # intro/notice screens. Returns the detected state name or None.
   deadline = time.time() + get_secs(60)
+  advance_taps = 0
+  device_action.check_if_connecting()
   while time.time() < deadline:
-    device_action.flush_screenshot_cache()
-    for template in home_states:
-      if device_action.locate(template, min_search_time=get_secs(2), region_ltrb=game_window_ltrb()):
-        info("Home screen detected.")
-        return True
+    state = detect_home_state()
+    if state:
+      info(f"Home screen detected ({state}).")
+      return state
     # Recover screens a previous run (or a finished training) may have left open.
     handled = False
-    if locate_grayscale(flow_templates["overview"], min_search_time=get_secs(1)):
+    if device_action.locate(flow_templates["overview"], min_search_time=get_secs(1)):
       info("Training overview screen detected, collecting the results.")
       wait_for_and_click("assets/buttons/ok_btn.png", timeout_s=get_secs(15))
       handled = True
-    if locate_grayscale(flow_templates["complete_career_btn"], min_search_time=get_secs(1)):
+    if device_action.locate(flow_templates["complete_career_btn"], min_search_time=get_secs(1)):
       info("Complete Career screen detected, finishing the leftover career first.")
       if not complete_career():
-        return False
+        return None
       handled = True
     if handled:
+      advance_taps = 0
       deadline = time.time() + get_secs(30)
       continue
     # Actively try to navigate back to home: the main menu's Home tab jumps
@@ -1165,20 +1251,29 @@ def step_reach_home():
     # before the slower to_home / back button walk.
     if device_action.locate_and_click(flow_templates["home_tab"], min_search_time=get_secs(1), region_ltrb=game_window_ltrb()):
       info("Clicked the main menu Home tab.")
+      advance_taps = 0
       sleep(get_secs(3))
       continue
     if device_action.locate_and_click("assets/buttons/to_home.png", min_search_time=get_secs(1), region_ltrb=game_window_ltrb()):
       info("Clicked 'to home' button.")
+      advance_taps = 0
       sleep(get_secs(3))
       continue
     if device_action.locate_and_click("assets/buttons/back_btn.png", min_search_time=get_secs(1), region_ltrb=game_window_ltrb()):
       info("Clicked 'back' button.")
+      advance_taps = 0
       sleep(get_secs(2))
       continue
-    dismiss_popups()
+    if dismiss_popups():
+      advance_taps = 0
+    elif advance_taps < MAX_ADVANCE_TAPS:
+      if advance_taps == 0:
+        info("No known navigation button or popup found, tapping to advance the screen.")
+      tap_to_advance()
+      advance_taps += 1
     sleep(0.5)
   error("Could not reach the home screen within 60 seconds.")
-  return False
+  return None
 
 def select_load_list_slot(slot):
   # Click the Nth (1-based) "Load List" button on the My Agendas screen.
@@ -1227,12 +1322,12 @@ def confirm_training_started(timeout_s=30):
     device_action.flush_screenshot_cache()
     if not bot.is_bot_running:
       return "failed"
-    if locate_grayscale(flow_templates["start_btn"], min_search_time=0):
+    if device_action.locate(flow_templates["start_btn"], min_search_time=0):
       debug("Final Confirmation screen still visible, waiting for it to leave.")
       bounce_sighted = False
       sleep(1)
       continue
-    if locate_grayscale(flow_templates["start_career_button"], min_search_time=0):
+    if device_action.locate(flow_templates["start_career_button"], min_search_time=0):
       if not bounce_sighted:
         debug("Support Formation screen sighted after Start!, re-checking before calling it a bounce.")
         bounce_sighted = True
@@ -1255,7 +1350,7 @@ def recover_after_start_bounce(timeout_s=60):
     # The Independent Training view has neither a back button nor a home
     # career button: once it is up, the training is running and there is
     # nowhere left to walk.
-    if locate_grayscale(flow_templates["independent_training_banner"], min_search_time=0):
+    if device_action.locate(flow_templates["independent_training_banner"], min_search_time=0):
       info("Independent Training view is on screen, the training is running.")
       return "training_independently"
     state = detect_career_state(min_search=0)
@@ -1282,11 +1377,11 @@ def navigate_home_from_training(timeout_s=30):
     if detect_career_state(min_search=0):
       info("Home screen reached from the Independent Training view.")
       return True
-    if locate_grayscale_and_click(flow_templates["to_home_menu"], min_search_time=get_secs(1)):
+    if device_action.locate_and_click(flow_templates["to_home_menu"], min_search_time=get_secs(1)):
       info("Clicked To Home in the menu.")
       sleep(get_secs(2))
       continue
-    if locate_grayscale_and_click(flow_templates["menu_btn"], min_search_time=get_secs(1)):
+    if device_action.locate_and_click(flow_templates["menu_btn"], min_search_time=get_secs(1)):
       debug("Opened the menu.")
       sleep(get_secs(1.5))
       continue
@@ -1297,19 +1392,28 @@ def navigate_home_from_training(timeout_s=30):
 
 def run_career_cycle():
   # One full career loop: home -> career setup (screens 2-12) -> training (~50 min) -> overview -> skill points -> completion -> home again. Returns "completed" (ran start to finish), "restarted" (leftover handled or launch failed, loop back to the home screen) or "failed".
+  # After an emulator restart the game can come back on any screen; detect the
+  # popup or the training view before walking home.
+  if device_action.locate(flow_templates["independent_training_popup"], min_search_time=0):
+    info("Independent Training popup is already open, resuming the wait.")
+    return "restarted" if finish_from_training_popup() else "failed"
+  if device_action.locate(flow_templates["independent_training_banner"], min_search_time=0):
+    info("Independent Training view is on screen, navigating home.")
+    navigate_home_from_training()
   # Screen 1. Home screen: dispatch on the career button state. The popup in 1B (Independent Training) is handled inside the two career-state handlers below.
-  info("Navigating to the home screen.")
-  if not step_reach_home():
+  info("Checking the home screen state.")
+  state = step_reach_home()
+  if not state:
     return "failed"
-  if locate_grayscale(flow_templates["post_career"], min_search_time=get_secs(2)):
+  if state == "post_career":
     if not handle_post_career_state():
       return "failed"
     return "restarted"  # leftover career finished, loop back to screen 1
-  if locate_grayscale(flow_templates["training_independently"], min_search_time=get_secs(2)):
+  if state == "training_independently":
     if not handle_training_independently_state():
       return "failed"
     return "restarted"  # training finished, loop back to screen 1
-  # No training: start a new career.
+  # state == "career_btn": no training running.
   info("No training found, starting a new career.")
   if not wait_for_and_click(flow_templates["career_btn"], timeout_s=get_secs(15)):
     return "failed"
@@ -1406,59 +1510,14 @@ def run_career_cycle():
       return "failed"
 
   # Screens 13-13B. The training runs in real time: navigate home (Menu ->
-  #     To Home) and wait at the Independent Training popup for the OCR timer
-  #     to hit zero, instead of sitting on the resource-heavy training view.
+  #     To Home), then wait at the Independent Training popup for the OCR timer
+  #     to hit zero instead of sitting on the resource-heavy training view.
   info("Navigating home to wait at the Independent Training popup to conserve system resources.")
-  if navigate_home_from_training():
-    if handle_training_independently_state():
-      info("Career cycle complete, back at the home screen.")
-      return "completed"
+  if not navigate_home_from_training():
+    error("Could not navigate home from the Independent Training view.")
     return "failed"
-  # Fallback: keep the training view on screen and poll as before.
-  sleep_through_training()
-  state = wait_for_training_completion()
-  if state is None:
+  if not handle_training_independently_state():
     return "failed"
-  if state == "bounced":
-    # The session bounced back to the career setup screens. Walk home; the
-    # next cycle dispatches on whatever state it finds there (training still
-    # running, results ready, or nothing running).
-    career = recover_after_start_bounce()
-    if career:
-      info(f"Bounced session recovered (home shows the {career} state), restarting the cycle.")
-      return "restarted"
-    error("Could not recover from the bounced session.")
-    return "failed"
-  if state == "home":
-    # No career running: the career was already fully collected and completed.
-    info("Career already completed and collected, nothing to do.")
-    return "restarted"
-  if state == "post_career":
-    # Results open via the Post-Career popup, which finishes the career itself.
-    if not handle_post_career_state():
-      return "failed"
-    return "restarted"
-
-  # Screen 14. Overview -> OK (state == "overview"); state == "complete"
-  #     means the game went straight to the Complete Career screen.
-  if state == "overview":
-    info("Clicking OK on the overview screen.")
-    if not wait_for_and_click("assets/buttons/ok_btn.png", timeout_s=get_secs(30)):
-      warning("Could not click OK on the overview screen, trying to continue from the Complete Career screen.")
-
-  # Screens 15-18. Complete Career: spend all skill points (first round does
-  #     a cost-aware full scan of the skill list, later rounds buy the first
-  #     affordable skill; repeats while unspent points are detected).
-  info("Spending all skill points.")
-  if not spend_all_skill_points():
-    return "failed"
-
-  # Screens 19-28. Career completion sequence: Finish -> Next -> Confirm x2 ->
-  #     Close -> adaptive Next loop (sparks, details, rating, rewards and the
-  #     event reward screens, checking to_home each iteration) -> to_home on
-  #     the career complete screen -> home screen.
-  info("Walking through the career completion sequence.")
-  complete_career_sequence()
   info("Career cycle complete, back at the home screen.")
   return "completed"
 
@@ -1470,12 +1529,27 @@ def main():
   if not focus_umamusume():
     error("Failed to focus Umamusume window")
     return
+  if bot.use_adb and (adb_actions.device is None or not adb_alive()):
+    error(f"No ADB connection to {bot.device_id}, exiting.")
+    return
   cycle = 0
   try:
     while bot.is_bot_running:
       cycle += 1
       info(f"=== Training cycle {cycle} starting. ===")
-      status = run_career_cycle()
+      try:
+        status = run_career_cycle()
+      except device_action.BotStopException:
+        raise
+      except (AdbError, OSError) as e:
+        # The emulator was closed/restarted mid-run: wait for ADB to come
+        # back, then restart the cycle so the current screen is re-detected
+        # (the popup/training view is handled at the top of run_career_cycle).
+        warning(f"ADB connection lost ({e}), attempting to reconnect.")
+        if not recover_adb_connection():
+          error(f"Could not restore the ADB connection to {bot.device_id}, exiting.")
+          break
+        continue
       if status == "failed":
         error("Independent training flow failed, see logs above.")
         break
