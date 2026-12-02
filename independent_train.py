@@ -2,6 +2,7 @@
 # Usage:
 #   py independent_train.py
 #   py independent_train.py --card "Card Name" --agenda 3
+#   py independent_train.py --card "Planned Perfection" --agenda 3 --debug 2 --save-images
 #
 # Portrait orientation only, designed for ADB (MumuPlayer), mirrors auto_misc.py's setup.
 # Runs indefinitely, one full career cycle after another. Screen numbers refer
@@ -27,7 +28,7 @@
 #   18  complete career (all points spent) -> Complete Career button
 #   19  complete career confirmation -> Finish
 #   20  career rank -> Next
-#   21  sparks, umamusume details, rating, rewards and the event reward screens: Confirm x2, Close, then an adaptive Next loop that dismisses the follow-trainer popup with Cancel when it appears, checks to_home each iteration and clicks it on the career complete screen
+#   21  sparks, umamusume details, rating, rewards and the event reward screens: reactive click chain (next / next2 / confirm / ok / retry / close, plus Cancel for the follow-trainer popup once past Finish) until to_home appears on the career complete screen
 #       (28) -> loop back to screen 1
 #
 #   TODO for later:
@@ -38,6 +39,8 @@
 #   - locate_and_click - device_action_wrapper'den kullan
 #   - get_secs'den sonra sleep'lere gerek yok
 #   - skill_list_everything.json'da gene version olanlari alma - scrape_skilss.py ile ayiklanmis dosya yap
+#   - auto misc - lr_match'i kullan step yerine
+#   -  [INFO] Pressing Next (3). > [INFO] No more Next buttons visible, looking for to_home. /// It should click close instead
 
 import argparse
 import os
@@ -852,7 +855,7 @@ def poll_training_completion_state(timeout_s=60):
     sleep(1)
   return None
 
-def wait_independent_training_popup(max_wait_s=55 * 60):
+def wait_independent_training_popup(max_wait_s=51 * 60):
   # Wait at the main-menu Independent Training popup until the training ends:
   # OCR the time left, sleep the countdown in real time (never past max_wait_s),
   # then confirm "0:00:00" with a second read. An interrupting popup that
@@ -1115,76 +1118,92 @@ def detect_home_state(min_search_time=2.0):
     sleep(0.5)
 
 def complete_career_sequence():
-  # Finish -> Next -> Confirm x2 -> Close -> adaptive Next/to_home loop (the number of Next screens varies) until the home screen is reached.
-  deadline = time.time() + get_secs(120)
+  # The screens after Complete Career vary a lot between runs, so react to
+  # whatever button is on screen instead of a fixed step list: click the first
+  # recognized button in priority order until to_home appears (screen 28).
+  # Cancel is only allowed after Finish: the Complete Career confirmation
+  # (screen 19) has its own Cancel, and clicking that would abort the career.
+  templates = {
+    "to_home": "assets/buttons/to_home.png",
+    "complete_career_btn": "assets/buttons/complete_career_btn.png",
+    "finish": "assets/buttons/Finish.png",
+    "next": "assets/buttons/next_btn.png",
+    "next2": "assets/buttons/next2_btn.png",
+    "confirm": "assets/buttons/confirm_btn.png",
+    "ok_btn": "assets/buttons/ok_btn.png",
+    "retry": "assets/buttons/retry_btn.png",
+    "close_btn": "assets/buttons/close_btn.png",
+    "cancel_btn": "assets/buttons/cancel_btn.png",
+  }
+  offset_x = constants.GAME_WINDOW_REGION[0]
+  deadline = time.time() + get_secs(180)
+  finished = False
+  previous_click = None
+  same_clicks = 0
 
-  
-  # 0. Complete Career button
+  def click_box(box, name):
+    x, y, w, h = box
+    device_action.click(target=(offset_x + x + w // 2, y + h // 2), text=f"Clicked {name} match: {box}")
+
   info("Completing Career.")
-  if not wait_for_and_click("assets/buttons/complete_career_btn.png", timeout_s=get_secs(20)):
-    warning("Finish button not found, trying to continue anyway.")
-    
-  # 1. Finish
-  info("Pressing Finish.")
-  if not wait_for_and_click("assets/buttons/Finish.png", timeout_s=get_secs(20)):
-    warning("Finish button not found, trying to continue anyway.")
-
-  # 2. Click Next
-  info("Pressing Next.")
-  if not wait_for_and_click("assets/buttons/next_btn.png", timeout_s=get_secs(20)):
-    warning("Next button not found after Finish.")
-
-  # 3. Click Confirm twice
-  for i in range(1, 3):
-    info(f"Pressing Confirm ({i}/2).")
-    if not wait_for_and_click("assets/buttons/confirm_btn.png", timeout_s=get_secs(15)):
-      warning(f"Confirm button ({i}/2) not found.")
-
-  # 4. Click Close
-  info("Pressing Close.")
-  if not wait_for_and_click("assets/buttons/close_btn.png", timeout_s=get_secs(15)):
-    warning("Close button not found.")
-
-  # 5. Adaptive Next/to_home loop: click Next while it's visible, but also
-  #    check for to_home on every iteration so we don't waste time when the
-  #    Next screens have ended. Up to 15 Next clicks to avoid infinite loops.
-  next_count = 0
-  home_clicked = False
-  while next_count < 15 and time.time() < deadline:
+  while time.time() < deadline:
     device_action.flush_screenshot_cache()
-    # A follow-trainer popup (Cancel / Follow) can interrupt the reward
-    # screens and intercepts clicks to everything behind it, so Cancel is
-    # checked before any other button.
-    if device_action.locate_and_click("assets/buttons/cancel_btn.png", min_search_time=get_secs(1), region_ltrb=game_window_ltrb()):
-      info("Follow-trainer popup dismissed with Cancel.")
+    screenshot = device_action.screenshot()
+    matches = device_action.multi_match_templates(templates, screenshot=screenshot, threshold=0.8)
+
+    # to_home is the end of the sequence (Career Complete screen).
+    if matches.get("to_home"):
+      info("Home button found, returning home.")
+      click_box(matches["to_home"][0], "to_home")
+      break
+
+    # Before Finish only the career-completion buttons are safe to click.
+    if not finished:
+      order = ("complete_career_btn", "finish")
+    else:
+      # Finish stays ahead of Cancel: a swallowed Finish tap leaves the
+      # confirmation up, and Cancel there would abort the career.
+      order = ("next", "next2", "confirm", "ok_btn", "retry", "close_btn", "finish", "cancel_btn")
+
+    clicked = None
+    for name in order:
+      boxes = matches.get(name)
+      if boxes:
+        clicked = name
+        if name == previous_click:
+          same_clicks += 1
+        else:
+          previous_click = name
+          same_clicks = 1
+        info(f"Pressing {name}." if same_clicks == 1 else f"Pressing {name} ({same_clicks}).")
+        click_box(boxes[0], name)
+        if name == "finish":
+          finished = True
+        break
+
+    if clicked:
+      if same_clicks > 20:
+        warning(f"Clicked {clicked} more than 20 times without progress, continuing to the home wait.")
+        break
       sleep(get_secs(1))
       continue
-    # Check for to_home first — it may appear on the same frame as the last Next
-    if device_action.locate_and_click("assets/buttons/to_home.png", min_search_time=get_secs(1), region_ltrb=game_window_ltrb()):
-      info("Home button found, returning home.")
-      home_clicked = True
-      break
-    if device_action.locate_and_click("assets/buttons/next_btn.png", min_search_time=get_secs(1), region_ltrb=game_window_ltrb()):
-      next_count += 1
-      info(f"Pressing Next ({next_count}).")
+
+    # Nothing recognized: a popup may be covering the screen. The follow-trainer
+    # popup (Cancel / Follow) is dismissed with Cancel.
+    if matches.get("cancel_btn"):
+      info("Dismissing a popup with Cancel.")
+      click_box(matches["cancel_btn"][0], "cancel_btn")
       sleep(get_secs(1))
       continue
     sleep(0.5)
-  if not home_clicked:
-    if next_count >= 15:
-      warning("Reached max Next clicks, falling back to to_home.")
-    else:
-      info("No more Next buttons visible, looking for to_home.")
-    if not wait_for_and_click("assets/buttons/to_home.png", timeout_s=get_secs(10)):
-      warning("to_home button not found.")
 
-  # 6. Keep trying to reach home screen, dismissing popups along the way
-  while time.time() < deadline:
-    device_action.flush_screenshot_cache()
-    if detect_career_state() is not None:
+  # Wait for the home screen, dismissing any leftover popups.
+  home_deadline = time.time() + get_secs(60)
+  while time.time() < home_deadline:
+    if detect_home_state(min_search_time=0):
       info("Home screen reached after career completion.")
       return True
-    dismiss_popups(max_rounds=3)
+    dismiss_popups(max_rounds=1)
     sleep(0.5)
 
   warning("Did not reach home screen within timeout, continuing anyway.")
