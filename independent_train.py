@@ -3,12 +3,13 @@
 #   py independent_train.py
 #   py independent_train.py --card "Card Name" --agenda 3
 #   py independent_train.py --card "Planned Perfection" --agenda 3 --debug 2 --save-images
+#   py independent_train.py --card "Card Name" --agenda 3 --tt   (also runs auto_misc team trials each career, see screen 13)
 #
 # Portrait orientation only, designed for ADB (MumuPlayer), mirrors auto_misc.py's setup.
 # Runs indefinitely, one full career cycle after another. Screen numbers refer
 # to the screenshots in devtools/independent_flow; the whole loop lives in
 # run_career_cycle():
-#   1   home screen -> career button state (1B shows the Independent Training popup while a career is running/finished); unrecognized intro/notice screens are advanced with a safe-space tap:
+#   1   home screen -> career button state (1B shows the Independent Training popup while a career is running/finished); leftover screens are walked home with one reactive template chain (popups answered with No first: a dialog titled "Confirm" only offers No/Yes), and unrecognized intro/notice screens are advanced with a safe-space tap:
 #         Post-Career ribbon (training completed) -> popup -> Career button -> Complete Career screen -> finish the career,
 #         Training Independently ribbon (training running) -> popup -> OCR timer -> wait at the popup until it shows 0:00:00 (interrupting popups are dismissed with their OK button; if the popup closes first, the overview/Complete Career screen is detected instead), Career button (no training) -> start a new career
 #   2   scenario selection -> next
@@ -23,6 +24,7 @@
 #   11  agenda (filled): confirm the load (0, 1 or 2 popups: overwrite.png else close_btn.png), close the agenda screen
 #   12  final confirmation (filled) -> hit Start the moment it is reachable
 #   13  independent training: verify it actually began (the game can bounce back to the Support Formation screen right after Start!), then leave for the home screen via the Menu (13B: To Home) and wait at the Independent Training popup for the OCR timer to hit 0:00:00 (a popup that closes first is caught by polling the completion screens)
+#       --tt option: right after reaching home and BEFORE the popup is opened, run "py auto_misc.py --tt" as a child process (team trials) and then restart the cycle, which walks back home and opens the popup as usual
 #   14  overview screen -> OK
 #   15  complete career screen -> spend all skill points (16-18: skill screen rounds, repeating while unspent points are detected): read SP counter (OCR), scan the whole list recording cost + gold flag + buy-list match, scroll back to top, then a two-tier greedy second pass: tier 1 buys every affordable skill from the stored buy list (config.json -> skill.skill_list), tier 2 maximizes the number of remaining skills bought (a gold skill's listed price includes the skill under it, which buying the gold auto-buys; if the base was picked as a cheaper single the plan upgrades it to the gold for the difference), the top of the list is reserved (pre-bought row 1 + 2 rows never bought)
 #   18  complete career (all points spent) -> Complete Career button
@@ -46,6 +48,7 @@
 import argparse
 import os
 import re
+import subprocess
 import sys
 import time
 
@@ -193,6 +196,8 @@ launch_parser.add_argument('--card', type=str, default=None,
        'If omitted, the first card showing the last login banner is picked instead.')
 launch_parser.add_argument('--agenda', type=int, choices=[1, 2, 3], default=1,
   help='Which "Load List" slot to use on the My Agendas screen. Defaults to 1.')
+launch_parser.add_argument('--tt', action='store_true',
+  help='After each training starts and the bot is back home, run "py auto_misc.py --tt" (team trials) and then restart the cycle.')
 launch_args, _ = launch_parser.parse_known_args()
 
 # ---------------------------------------------------------------------------
@@ -225,6 +230,7 @@ flow_templates = {
 }
 
 dismiss_templates = {
+  "no_btn": "assets/buttons/no_btn.png",
   "ok_btn": "assets/buttons/ok_btn.png",
   "ok_2_btn": "assets/buttons/ok_2_btn.png",
   "confirm_btn": "assets/buttons/confirm_btn.png",
@@ -242,7 +248,12 @@ def game_window_ltrb():
 
 MAX_CARD_CYCLES = 75          # refresh cycles before giving up on a card
 MAX_ADVANCE_TAPS = 20         # safe-space taps allowed per blocked screen before giving up
+TT_MISC_TIMEOUT_S = 10 * 60   # hard cap for the optional --tt auto_misc (team trials) run
 CARD_NAME_MATCH_THRESHOLD = 0.75  # rapidfuzz ratio required to accept an OCR name match
+# A dialog's green TITLE plate ("Confirm") uses the same art as confirm_btn.png,
+# so the template also matches a few hundred pixels above the button row.
+# Titles are drawn near the top of the portrait dialog; real buttons sit lower.
+CONFIRM_TITLE_MAX_Y = 600
 CARD_OCR_DEBUG_TOP_N = 20      # closest OCR readouts logged when a card name does not match
 
 # Skill screen ("Learn") constants, measured on a 800x1080 portrait screenshot.
@@ -328,14 +339,19 @@ def settle_skill_scroll(max_wait_s=3.5):
 # Generic helpers
 # ---------------------------------------------------------------------------
 def dismiss_popups(max_rounds=3):
-  # Dismiss unexpected popups (ok / confirm / close / cancel). Returns True if any were clicked.
+  # Dismiss unexpected popups, No first (a dialog titled "Confirm" is answered
+  # with its No button), then ok / confirm / close / cancel. Returns True if
+  # any were clicked.
   any_clicked = False
   for _ in range(max_rounds):
     device_action.flush_screenshot_cache()
     screenshot = device_action.screenshot()
     matches = device_action.multi_match_templates(dismiss_templates, screenshot=screenshot)
+    # The dialog title shares confirm_btn's art; only the button row is real.
+    if matches.get("confirm_btn"):
+      matches["confirm_btn"] = [box for box in matches["confirm_btn"] if box[1] >= CONFIRM_TITLE_MAX_Y]
     clicked = False
-    for name in ["ok_btn", "ok_2_btn", "confirm_btn", "close_btn", "cancel_btn"]:
+    for name in ["no_btn", "ok_btn", "ok_2_btn", "confirm_btn", "close_btn", "cancel_btn"]:
       boxes = matches.get(name)
       if boxes:
         x, y, w, h = boxes[0]
@@ -1272,6 +1288,7 @@ def complete_career_sequence():
     "close_btn": "assets/buttons/close_btn.png",
     "cancel_btn": "assets/buttons/cancel_btn.png",
     "radio_btn": "assets/buttons/radio_btn.png",
+    "no_btn": "assets/buttons/no_btn.png",
   }
   offset_x = constants.GAME_WINDOW_REGION[0]
   deadline = time.time() + get_secs(180)
@@ -1289,6 +1306,10 @@ def complete_career_sequence():
     device_action.flush_screenshot_cache()
     screenshot = device_action.screenshot()
     matches = device_action.multi_match_templates(templates, screenshot=screenshot, threshold=0.8)
+    # The "Confirm" dialog title shares confirm_btn's art: only the button row
+    # (lower part of the portrait screen) is clickable, never the title.
+    if matches.get("confirm"):
+      matches["confirm"] = [box for box in matches["confirm"] if box[1] >= CONFIRM_TITLE_MAX_Y]
 
     # Skill Evolution screen (19.5): its Confirm starts disabled, so select the
     # options before the generic chain can press it. Radio buttons only appear
@@ -1311,7 +1332,7 @@ def complete_career_sequence():
     else:
       # Finish stays ahead of Cancel: a swallowed Finish tap leaves the
       # confirmation up, and Cancel there would abort the career.
-      order = ("next", "next2", "confirm", "ok_btn", "retry", "close_btn", "finish", "cancel_btn")
+      order = ("next", "next2", "no_btn", "confirm", "ok_btn", "retry", "close_btn", "finish", "cancel_btn")
 
     clicked = None
     for name in order:
@@ -1377,9 +1398,32 @@ def complete_career(screen_verified=False):
 # ---------------------------------------------------------------------------
 def step_reach_home():
   # Wait until the home screen shows one of the three career button states,
-  # actively navigating back when needed. When every known navigation button
-  # and popup fails, a bounded safe-space tap advances unrecognized
-  # intro/notice screens. Returns the detected state name or None.
+  # actively navigating back when needed. Each round takes one screenshot and
+  # matches every button at once (the same reactive chain as the completion
+  # phase); the first match in the catching order is pressed. Popups come
+  # first: a dialog titled "Confirm" only offers No/Yes, and its green title
+  # also matches confirm_btn.png, so No must win before any navigation attempt.
+  # cancel_btn is deliberately absent: on the Independent Training popup it
+  # would abandon the running training. When every known button and popup
+  # fails, a bounded safe-space tap advances unrecognized intro/notice screens.
+  templates = {
+    "no_btn": "assets/buttons/no_btn.png",
+    "ok_2_btn": "assets/buttons/ok_2_btn.png",
+    "ok_btn": "assets/buttons/ok_btn.png",
+    "confirm_btn": "assets/buttons/confirm_btn.png",
+    "close_btn": "assets/buttons/close_btn.png",
+    "home_tab": flow_templates["home_tab"],
+    "to_home_menu": flow_templates["to_home_menu"],
+    "to_home": "assets/buttons/to_home.png",
+    "back_btn": "assets/buttons/back_btn.png",
+    "complete_career_btn": flow_templates["complete_career_btn"],
+  }
+  # Catching order. Navigation buttons come before close: the Menu overlay's
+  # "To Home" is the direct way out, while its Close only returns to the
+  # training view. The main menu's Home tab jumps straight home from any
+  # random game screen, so it beats the slower to_home / back walk.
+  order = ("no_btn", "ok_2_btn", "ok_btn", "confirm_btn", "home_tab", "to_home_menu", "to_home", "close_btn", "back_btn")
+  offset_x = constants.GAME_WINDOW_REGION[0]
   deadline = time.time() + get_secs(60)
   advance_taps = 0
   device_action.check_if_connecting()
@@ -1388,42 +1432,33 @@ def step_reach_home():
     if state:
       info(f"Home screen detected ({state}).")
       return state
+    device_action.flush_screenshot_cache()
+    screenshot = device_action.screenshot(region_ltrb=game_window_ltrb())
+    matches = device_action.multi_match_templates(templates, screenshot=screenshot, threshold=0.8)
+    # The dialog title shares confirm_btn's art; only the button row is real.
+    if matches.get("confirm_btn"):
+      matches["confirm_btn"] = [box for box in matches["confirm_btn"] if box[1] >= CONFIRM_TITLE_MAX_Y]
     # Recover screens a previous run (or a finished training) may have left open.
-    handled = False
-    if device_action.locate(flow_templates["overview"], min_search_time=get_secs(1)):
-      info("Training overview screen detected, collecting the results.")
-      wait_for_and_click("assets/buttons/ok_btn.png", timeout_s=get_secs(15))
-      handled = True
-    if device_action.locate(flow_templates["complete_career_btn"], min_search_time=get_secs(1)):
+    if matches.get("complete_career_btn"):
       info("Complete Career screen detected, finishing the leftover career first.")
       if not complete_career():
         return None
-      handled = True
-    if handled:
       advance_taps = 0
       deadline = time.time() + get_secs(30)
       continue
-    # Actively try to navigate back to home: the main menu's Home tab jumps
-    # straight to the home screen from any random game screen, so try it
-    # before the slower to_home / back button walk.
-    if device_action.locate_and_click(flow_templates["home_tab"], min_search_time=get_secs(1), region_ltrb=game_window_ltrb()):
-      info("Clicked the main menu Home tab.")
+    clicked = None
+    for name in order:
+      boxes = matches.get(name)
+      if boxes:
+        clicked = name
+        x, y, w, h = boxes[0]
+        device_action.click(target=(offset_x + x + w // 2, y + h // 2), text=f"Clicked {name} to return home.")
+        break
+    if clicked:
       advance_taps = 0
-      sleep(get_secs(3))
+      sleep(get_secs(3) if clicked in ("home_tab", "to_home_menu", "to_home") else get_secs(1.5))
       continue
-    if device_action.locate_and_click("assets/buttons/to_home.png", min_search_time=get_secs(1), region_ltrb=game_window_ltrb()):
-      info("Clicked 'to home' button.")
-      advance_taps = 0
-      sleep(get_secs(3))
-      continue
-    if device_action.locate_and_click("assets/buttons/back_btn.png", min_search_time=get_secs(1), region_ltrb=game_window_ltrb()):
-      info("Clicked 'back' button.")
-      advance_taps = 0
-      sleep(get_secs(2))
-      continue
-    if dismiss_popups():
-      advance_taps = 0
-    elif advance_taps < MAX_ADVANCE_TAPS:
+    if advance_taps < MAX_ADVANCE_TAPS:
       if advance_taps == 0:
         info("No known navigation button or popup found, tapping to advance the screen.")
       tap_to_advance()
@@ -1546,6 +1581,46 @@ def navigate_home_from_training(timeout_s=30):
     sleep(1)
   warning("Could not navigate home from the Independent Training view.")
   return False
+
+def run_auto_misc_tt(timeout_s=TT_MISC_TIMEOUT_S):
+  # Optional team-trials run (--tt), started once the bot is back home with the
+  # training still running and BEFORE the Independent Training popup is
+  # opened. auto_misc.py runs its whole loop at import time, so it cannot be
+  # imported: it is launched as a child process. It has no "done" return; its
+  # own loop quit()s once it has been stuck on a screen without a known
+  # button for ~20 polls, which is the end of the team-trials job. A hard
+  # timeout guards against a child that never gets stuck.
+  cmd = [sys.executable, "auto_misc.py", "--tt"]
+  info(f"Running the optional team-trials task: {' '.join(cmd)}")
+  debug(f"auto_misc resolves its device from config (use_adb={bot.use_adb}, device={bot.device_id}).")
+  try:
+    proc = subprocess.Popen(cmd, cwd=os.getcwd())
+  except OSError as e:
+    warning(f"Could not start auto_misc: {e}")
+    return
+  deadline = time.time() + timeout_s
+  while proc.poll() is None and bot.is_bot_running and time.time() < deadline:
+    time.sleep(1)
+  if proc.poll() is None:
+    if not bot.is_bot_running:
+      info("Stop requested, ending the team-trials task early.")
+    else:
+      warning(f"Team-trials task did not finish within {timeout_s // 60} minutes, stopping it.")
+    proc.terminate()
+    try:
+      proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+      proc.kill()
+      proc.wait(timeout=10)
+  # The child clicked around the game and kept its own screenshot cache, so
+  # the parent's cached frame is stale.
+  device_action.flush_screenshot_cache()
+  if not bot.is_bot_running:
+    return
+  if proc.returncode == 0:
+    info("Team-trials task finished, restarting the career cycle.")
+  else:
+    warning(f"Team-trials task exited with code {proc.returncode}, restarting the career cycle anyway.")
 
 def run_career_cycle():
   # One full career loop: home -> career setup (screens 2-12) -> training (~50 min) -> overview -> skill points -> completion -> home again. Returns "completed" (ran start to finish), "restarted" (leftover handled or launch failed, loop back to the home screen) or "failed".
@@ -1673,6 +1748,14 @@ def run_career_cycle():
   if not navigate_home_from_training():
     error("Could not navigate home from the Independent Training view.")
     return "failed"
+  # --tt: the training is running and the bot is home with the popup still
+  # closed, so run the team-trials task now. Restarting the cycle afterwards
+  # re-detects the home state, opens the popup and waits for its timer.
+  if launch_args.tt:
+    run_auto_misc_tt()
+    if bot.is_bot_running:
+      info("Team-trials task done, restarting the cycle to reopen the training popup.")
+    return "restarted"
   if not handle_training_independently_state():
     return "failed"
   info("Career cycle complete, back at the home screen.")
