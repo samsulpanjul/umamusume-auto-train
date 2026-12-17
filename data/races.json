@@ -312,6 +312,23 @@
         "gained": 3800
       }
     },
+    "TCK Jo-o Hai":{
+      "grade": "G3",
+      "date": "Late Jan",
+      "racetrack": "Ooi",
+      "terrain": "Dirt",
+      "distance":{
+        "type": "Mile",
+        "meters": 1600
+      },
+      "sparks": [
+        "-"
+      ],
+      "fans": {
+        "required":1000,
+        "gained":2200
+      }
+    },
     "Kisaragi Sho": {
       "grade": "G3",
       "date": "Early Feb",
